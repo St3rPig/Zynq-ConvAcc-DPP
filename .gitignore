@@ -25,6 +25,7 @@ __pycache__/
 
 # Internal project management
 claude_code_instructions.md
+docs/
 
 # OS
 .DS_Store
