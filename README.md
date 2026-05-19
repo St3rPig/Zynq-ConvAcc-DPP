@@ -7,7 +7,7 @@ multiplications per DSP48E1 with zero computation error.
 ## Key Features
 
 - **DPP MAC**: 2 INT8 multiplications per DSP48E1 (sign normalisation +
-  carry correction, exhaustively verified over 16.5 M input combinations)
+  carry correction, exhaustively verified over 16.7 M input combinations)
 - **Parameterized parallelism**: P=1…256 output channels computed in parallel
 - **Complete PYNQ flow**: AXI-Lite Python driver, interactive Jupyter demo
 - **Hardware verified**: cycle-accurate results on xc7z015 at 50 MHz
@@ -63,9 +63,10 @@ The FSM per output pixel: `S_IDLE → S_ADDR → S_PIPE → S_MAC(×IC×9) → S
 
 **1. Synthesize and generate bitstream**
 
-```tcl
-vivado -mode batch -source scripts/package_and_build.tcl
-```
+Open Vivado 2019.1, create a new project targeting xc7z015clg485-2, add all
+files under `rtl/` as sources, create a block design with the ZYNQ7 Processing
+System, connect the AXI-Lite interface to `conv_top`, run synthesis and
+implementation, and export the bitstream (`.bit`) and hardware handoff (`.hwh`).
 
 **2. Copy to PYNQ board**
 
@@ -83,19 +84,16 @@ Open `conv_acc_demo_dpp.ipynb` in the PYNQ Jupyter server, run all cells.
 
 ```
 rtl/
-  dpp_mac.v              DPP MAC unit: 2×INT8 per DSP48E1
+  dpp_mac.v              DPP MAC unit: 2×INT8 per DSP48E1 (fabric carry correction)
+  dpp_mac_v2.v           DPP MAC variant: carry correction via DSP48E1 C-port
   conv_engine_int8.v     Parameterized convolution engine + FSM
   conv_top.v             AXI-Lite slave wrapper
   tb_dpp_int8.v          Simulation testbench (Vivado 2019.1)
+  tb_dpp_mac_v2.v        Exhaustive testbench for dpp_mac_v2 (requires UNISIM)
 driver/
   conv_acc_driver.py     Python MMIO driver (PYNQ)
 notebooks/
   conv_acc_demo_dpp.ipynb  Interactive demo + performance analysis
-scripts/
-  package_and_build.tcl  Vivado: create IP, BD, synthesize, implement
-  repackage_ip.tcl       Update IP after RTL changes (no full rebuild)
-docs/
-  performance_summary.md Measured results table
 ```
 
 ## References
@@ -107,9 +105,3 @@ docs/
     Featuring Multi-Clock PW² Pipeline and Adaptive-Resolution Quantization,"
     IEEE TCAS-I, vol. 72, no. 8, Aug. 2025.
 
-## Acknowledgments
-
-This project was developed as a learning exercise. The RTL design, debugging
-(7 iterations of hardware testing), and documentation received substantial
-assistance from AI tools including Claude (Anthropic). The DPP technique and
-the theoretical basis are entirely from the papers cited above.
