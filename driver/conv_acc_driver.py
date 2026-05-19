@@ -14,35 +14,18 @@
 #    print(r['mae'], r['cycles'])
 # ================================================================
 
-import numpy as np
-import os
 import time
+from typing import Dict, Tuple
 
-# ================================================================
-# Register map  (byte offsets, 32-bit words)
-#
-# Must match conv_top.v Section 6/7 exactly.
-# ================================================================
-_REG = dict(
-    CTRL      = 0x00,   # W: bit0=start          R: bit1=busy
-    CFG_ICOC  = 0x04,   # W: [24:16]=OC  [7:0]=IC
-    CFG_HW    = 0x08,   # W: [22:16]=H   [6:0]=W
-    CFG_SHIFT = 0x0C,   # W: [5:0]=right-shift amount
-    FEAT_WR   = 0x10,   # W: [27:16]=addr  [7:0]=INT8
-    WGT_OC    = 0x14,   # W: [7:0]=oc index (latch)
-    WGT_WR    = 0x18,   # W: [23:16]=inner [7:0]=INT8
-    BIAS_ADDR = 0x1C,   # W: [7:0]=oc index (latch)
-    BIAS_DATA = 0x20,   # W: INT32, triggers write
-    OUT_ADDR  = 0x24,   # W: [15:0]=read address (latch)
-    OUT_DATA  = 0x28,   # R: [7:0]=INT8 result (sign-extended)
-    CYCLE_LO  = 0x2C,   # R: compute cycles [31:0]
-    CYCLE_HI  = 0x30,   # R: compute cycles [47:32]
-)
+import numpy as np
 
-CLK_MHZ = 50.0
+CLK_MHZ: float = 50.0
 
 
-# ================================================================
+class ConvAccError(RuntimeError):
+    """Raised when the accelerator fails or times out."""
+
+
 class ConvAcc:
     """
     Zynq-ConvAcc-DPP INT8 accelerator driver.
@@ -53,127 +36,143 @@ class ConvAcc:
       - Output INT8 → float32 dequantisation
       - INT32 bias with matched accumulator scale
 
+    PYNQ is imported lazily in __init__ so this module can be
+    imported on any machine for offline analysis.
+
     The hardware cycle counter measures PL computation time only,
-    excluding all PS↔PL communication overhead.
+    excluding all PS<->PL communication overhead.
     """
 
-    # Maximum dimensions supported by the hardware
-    MAX_IC = 16
-    MAX_OC = 256
-    MAX_HW = 16
+    MAX_IC: int = 16
+    MAX_OC: int = 256
+    MAX_HW: int = 16
 
-    def __init__(self, bit_path):
-        from pynq import Overlay, MMIO
+    # Register map (byte offsets) — must match conv_top.v exactly
+    _CTRL       = 0x00   # W: bit0=start          R: bit1=busy
+    _CFG_ICOC   = 0x04   # W: [24:16]=OC  [7:0]=IC
+    _CFG_HW     = 0x08   # W: [22:16]=H   [6:0]=W
+    _CFG_SHIFT  = 0x0C   # W: [5:0]=right-shift amount
+    _FEAT_WR    = 0x10   # W: [27:16]=addr  [7:0]=INT8
+    _WGT_OC     = 0x14   # W: [7:0]=oc index (latch)
+    _WGT_WR     = 0x18   # W: [23:16]=inner [7:0]=INT8
+    _BIAS_ADDR  = 0x1C   # W: [7:0]=oc index (latch)
+    _BIAS_DATA  = 0x20   # W: INT32, triggers write
+    _OUT_ADDR   = 0x24   # W: [15:0]=read address (latch)
+    _OUT_DATA   = 0x28   # R: [7:0]=INT8 result (sign-extended)
+    _CYCLE_LO   = 0x2C   # R: compute cycles [31:0]
+    _CYCLE_HI   = 0x30   # R: compute cycles [47:32]
+
+    def __init__(self, bit_path: str) -> None:
+        try:
+            from pynq import Overlay, MMIO
+        except ImportError as exc:
+            raise ImportError(
+                'PYNQ library not found.  '
+                'ConvAcc requires a PYNQ board with pynq installed.'
+            ) from exc
+
         self.bit_path = bit_path
-        self.ol       = Overlay(bit_path)
-        ip            = self.ol.ip_dict['conv_top_0']
-        self.mmio     = MMIO(ip['phys_addr'], ip['addr_range'])
-        self.base_addr = ip['phys_addr']
-        print('[ConvAcc-DPP] Overlay loaded.')
+        ol = Overlay(bit_path)
+        ip = ol.ip_dict['conv_top_0']
+        self.mmio = MMIO(ip['phys_addr'], ip['addr_range'])
+        self.base_addr: int = ip['phys_addr']
+        print('[ConvAcc-DPP] Overlay loaded: {}'.format(bit_path))
         print('[ConvAcc-DPP] conv_top_0 @ 0x{:08X}'.format(self.base_addr))
 
-    # ---- Public API ---------------------------------------------
+    def __repr__(self) -> str:
+        return 'ConvAcc({!r})'.format(self.bit_path)
 
-    def run(self, x, w, b, verbose=False):
+    # ── Public API ───────────────────────────────────────────────
+
+    def run(
+        self,
+        x: np.ndarray,
+        w: np.ndarray,
+        b: np.ndarray,
+        verbose: bool = False,
+        timeout_s: float = 10.0,
+    ) -> Dict:
         """
-        Full inference pass.
+        Run one full inference pass.
 
-        Args
-        ----
-        x : float32 ndarray  [IC, H, W]
-        w : float32 ndarray  [OC, IC, 3, 3]
-        b : float32 ndarray  [OC]
-        verbose : bool — print detailed diagnostics
+        Args:
+            x:         Feature map, float32 [IC, H, W].
+            w:         Weight tensor, float32 [OC, IC, 3, 3].
+            b:         Bias vector, float32 [OC].
+            verbose:   Print per-run diagnostics to stdout.
+            timeout_s: Seconds to wait for PL completion before
+                       raising ConvAccError.
 
-        Returns
-        -------
-        dict with keys:
-            y_fpga           float32 [OC, H, W]  dequantised output
-            y_ref            float32 [OC, H, W]  numpy reference
-            mae              float   mean absolute error
-            rmse             float   root mean square error
-            max_err          float   max absolute error
-            cycles           int     PL compute cycles (comms excluded)
-            t_comp_ms        float   compute time in ms
-            t_load_ms        float   data transfer time in ms
-            throughput_gmacs float   GMACs/s
-            shift            int     right-shift applied
-            scale_x          float   feature quantisation scale
-            scale_w          float   weight quantisation scale
+        Returns:
+            dict with keys:
+                y_fpga, y_ref        float32 [OC, H, W]
+                mae, rmse, max_err   float
+                cycles               int     (PL cycles, comms excluded)
+                t_comp_ms            float
+                t_load_ms            float
+                throughput_gmacs     float
+                shift                int
+                scale_x, scale_w     float
         """
         IC, H, W = x.shape
-        OC       = w.shape[0]
+        OC = w.shape[0]
 
-        _validate_shapes(x, w, b,
-                         self.MAX_IC, self.MAX_OC, self.MAX_HW)
+        _validate_shapes(x, w, b, self.MAX_IC, self.MAX_OC, self.MAX_HW)
 
         if verbose:
-            print('\n[ConvAcc-DPP] IC={} OC={} H={} W={}'.format(
-                IC, OC, H, W))
+            print('\n[ConvAcc-DPP] IC={} OC={} H={} W={}'.format(IC, OC, H, W))
 
-        # ── 1. INT8 symmetric quantisation ──────────────────
         x_int, sx = _quantize(x)
         w_int, sw = _quantize(w)
         scale_out = sx * sw
 
         b_int = np.clip(
             np.round(b / scale_out),
-            -(2**31 - 1), 2**31 - 1       # symmetric INT32 range
+            -(2**31 - 1), 2**31 - 1,
         ).astype(np.int32)
 
-        # ── 2. Data-driven shift calibration ────────────────
-        #    Compute exact INT32 accumulator range, then choose
-        #    the minimum shift that maps it into [-127, +127].
         shift = _compute_shift(x_int, w_int, b_int)
 
         if verbose:
-            print('[ConvAcc-DPP] scale_x={:.2e}  scale_w={:.2e}  '
-                  'shift={}'.format(sx, sw, shift))
+            print('[ConvAcc-DPP] scale_x={:.2e}  scale_w={:.2e}  shift={}'.format(
+                sx, sw, shift))
 
-        # ── 3. Write configuration registers ────────────────
-        self._write(0x04, (OC << 16) | IC)
-        self._write(0x08, (H  << 16) | W)
-        self._write(0x0C, shift)
+        # Configure hardware
+        self._write(self._CFG_ICOC,  (OC << 16) | IC)
+        self._write(self._CFG_HW,    (H  << 16) | W)
+        self._write(self._CFG_SHIFT, shift)
 
-        # ── 4. Load data (comm overhead, excluded from perf) ─
-        t0 = time.time()
+        # Load data (PS<->PL communication, excluded from perf counter)
+        t0 = time.monotonic()
         self._load_features(x_int, IC, H, W)
         self._load_weights(w_int, OC, IC)
         self._load_biases(b_int, OC)
-        t_load_ms = (time.time() - t0) * 1000
+        t_load_ms = (time.monotonic() - t0) * 1000.0
 
         if verbose:
-            print('[ConvAcc-DPP] Data load: {:.0f} ms '
-                  '(comm overhead, excluded)'.format(t_load_ms))
+            print('[ConvAcc-DPP] Data load: {:.0f} ms (PS<->PL overhead, excluded)'.format(
+                t_load_ms))
 
-        # ── 5. Start PL computation ─────────────────────────
-        self._write(0x00, 1)
+        # Start and wait
+        self._write(self._CTRL, 1)
+        self._wait_done(timeout_s)
 
-        # ── 6. Poll busy bit ────────────────────────────────
-        while self._read(0x00) & 0x2:
-            pass
-
-        # ── 7. Read hardware cycle counter ──────────────────
-        cycles    = (self._read(0x30) << 32) | self._read(0x2C)
-        t_comp_ms = cycles / (CLK_MHZ * 1e6) * 1000
-        macs      = OC * H * W * IC * 9
-        throughput = (macs / (t_comp_ms / 1000) / 1e9
-                      if t_comp_ms > 0 else 0.0)
+        # Read hardware cycle counter
+        cycles = (self._read(self._CYCLE_HI) << 32) | self._read(self._CYCLE_LO)
+        t_comp_ms = cycles / (CLK_MHZ * 1e6) * 1000.0
+        macs = OC * H * W * IC * 9
+        throughput = macs / (t_comp_ms / 1000.0) / 1e9 if t_comp_ms > 0 else 0.0
 
         if verbose:
-            print('[ConvAcc-DPP] PL compute: {:,} cycles = {:.3f} ms'
-                  .format(cycles, t_comp_ms))
-            print('[ConvAcc-DPP] Throughput: {:.3f} GMACs/s'
-                  .format(throughput))
+            print('[ConvAcc-DPP] PL compute: {:,} cycles = {:.3f} ms'.format(
+                cycles, t_comp_ms))
+            print('[ConvAcc-DPP] Throughput: {:.3f} GMACs/s'.format(throughput))
 
-        # ── 8. Read back INT8 outputs and dequantise ────────
+        # Read back and dequantise
         out_int = self._read_outputs(OC, H, W)
         y_fpga  = out_int.astype(np.float32) * scale_out * (2.0 ** shift)
+        y_ref   = _ref_conv2d(x, w, b)
 
-        # ── 9. Float32 reference convolution ────────────────
-        y_ref = _ref_conv2d(x, w, b)
-
-        # ── 10. Accuracy metrics ────────────────────────────
         err     = np.abs(y_fpga - y_ref)
         mae     = float(np.mean(err))
         rmse    = float(np.sqrt(np.mean(err ** 2)))
@@ -181,8 +180,8 @@ class ConvAcc:
 
         if verbose:
             status = 'PASS' if mae < 0.05 else 'FAIL'
-            print('[ConvAcc-DPP] MAE={:.6f} ({})  RMSE={:.6f}  '
-                  'MaxErr={:.6f}'.format(mae, status, rmse, max_err))
+            print('[ConvAcc-DPP] MAE={:.6f} ({})  RMSE={:.6f}  MaxErr={:.6f}'.format(
+                mae, status, rmse, max_err))
 
         return dict(
             y_fpga=y_fpga, y_ref=y_ref,
@@ -192,86 +191,93 @@ class ConvAcc:
             shift=shift, scale_x=sx, scale_w=sw,
         )
 
-    def read_cycles(self):
-        """Read the cycle counter from the last computation."""
-        return (self._read(0x30) << 32) | self._read(0x2C)
+    def read_cycles(self) -> int:
+        """Read the hardware cycle counter from the last computation."""
+        return (self._read(self._CYCLE_HI) << 32) | self._read(self._CYCLE_LO)
 
-    # ---- Private MMIO methods -----------------------------------
+    # ── Private MMIO helpers ─────────────────────────────────────
 
-    def _write(self, offset, val):
+    def _write(self, offset: int, val: int) -> None:
         self.mmio.write(offset, int(val) & 0xFFFFFFFF)
 
-    def _read(self, offset):
+    def _read(self, offset: int) -> int:
         return self.mmio.read(offset)
 
-    def _load_features(self, x_int, IC, H, W):
-        """
-        Write feature map to PL memory.
-        Address encoding: {ic[3:0], h[3:0], w[3:0]}  (12 bits)
-        FEAT_WR register: [27:16]=addr, [7:0]=data
-        """
-        for ic in range(IC):
-            for h in range(H):
-                for wi in range(W):
-                    addr = (ic << 8) | (h << 4) | wi
-                    val  = int(x_int[ic, h, wi]) & 0xFF
-                    self._write(0x10, (addr << 16) | val)
+    def _wait_done(self, timeout_s: float) -> None:
+        deadline = time.monotonic() + timeout_s
+        while self._read(self._CTRL) & 0x2:
+            if time.monotonic() > deadline:
+                raise ConvAccError(
+                    'Accelerator did not complete within {:.1f}s. '
+                    'Verify bitstream, configuration registers, and clock.'.format(
+                        timeout_s)
+                )
 
-    def _load_weights(self, w_int, OC, IC):
-        """
-        Write weight kernels to PL weight banks.
-        inner = ic*9 + kh*3 + kw  (0..143 for IC=16)
-        WGT_WR register: [23:16]=inner, [7:0]=data
-        """
-        for oc in range(OC):
-            self._write(0x14, oc)
-            for ic in range(IC):
-                for kh in range(3):
-                    for kw in range(3):
-                        inner = ic * 9 + kh * 3 + kw
-                        val   = int(w_int[oc, ic, kh, kw]) & 0xFF
-                        self._write(0x18, (inner << 16) | val)
+    def _load_features(
+        self, x_int: np.ndarray, IC: int, H: int, W: int
+    ) -> None:
+        """Write feature map to PL BRAM.  Address: {ic[3:0], h[3:0], w[3:0]}."""
+        ic_r, h_r, w_r = _meshgrid_ravel(IC, H, W)
+        addrs = (ic_r << 8) | (h_r << 4) | w_r
+        vals  = x_int.ravel().view(np.uint8).astype(np.uint32)
+        for word in (addrs << 16) | vals:
+            self.mmio.write(self._FEAT_WR, int(word))
 
-    def _load_biases(self, b_int, OC):
-        """
-        Write biases to PL bias memory.
-        Two writes per OC: latch address, then write data.
-        """
+    def _load_weights(
+        self, w_int: np.ndarray, OC: int, IC: int
+    ) -> None:
+        """Write weights to PL weight banks.  inner = ic*9 + kh*3 + kw."""
+        inner  = np.arange(IC * 9, dtype=np.uint32)
+        w_flat = w_int.reshape(OC, IC * 9).view(np.uint8).astype(np.uint32)
         for oc in range(OC):
-            self._write(0x1C, oc)
-            self._write(0x20, int(b_int[oc]) & 0xFFFFFFFF)
+            self.mmio.write(self._WGT_OC, oc)
+            for word in (inner << 16) | w_flat[oc]:
+                self.mmio.write(self._WGT_WR, int(word))
 
-    def _read_outputs(self, OC, H, W):
-        """
-        Read result tensor from PL output memory.
-        Address encoding: {oc[7:0], h[3:0], w[3:0]}  (16 bits)
-        OUT_DATA returns INT8 sign-extended to 32 bits by hardware.
-        """
-        out = np.zeros((OC, H, W), dtype=np.int8)
+    def _load_biases(self, b_int: np.ndarray, OC: int) -> None:
+        """Write INT32 biases to PL distributed memory."""
         for oc in range(OC):
-            for h in range(H):
-                for wi in range(W):
-                    addr = (oc << 8) | (h << 4) | wi
-                    self._write(0x24, addr)
-                    # Hardware sign-extends INT8 → 32 bits.
-                    # Extract lower 8 bits and restore Python sign.
-                    raw = self._read(0x28) & 0xFF
-                    out[oc, h, wi] = raw if raw < 0x80 else raw - 0x100
-        return out
+            self.mmio.write(self._BIAS_ADDR, oc)
+            self.mmio.write(self._BIAS_DATA, int(b_int[oc]) & 0xFFFFFFFF)
+
+    def _read_outputs(self, OC: int, H: int, W: int) -> np.ndarray:
+        """Read INT8 results from PL output BRAM.  Address: {oc[7:0], h[3:0], w[3:0]}."""
+        oc_r, h_r, w_r = _meshgrid_ravel(OC, H, W)
+        addrs = (oc_r << 8) | (h_r << 4) | w_r
+        out   = np.empty(OC * H * W, dtype=np.int8)
+        for i, addr in enumerate(addrs):
+            self.mmio.write(self._OUT_ADDR, int(addr))
+            raw    = self.mmio.read(self._OUT_DATA) & 0xFF
+            out[i] = raw if raw < 0x80 else raw - 0x100
+        return out.reshape(OC, H, W)
 
 
 # ================================================================
-# Module-level utility functions
+# Module-level utilities
 # ================================================================
 
-def _validate_shapes(x, w, b, max_ic, max_oc, max_hw):
-    """
-    Validate input array shapes against hardware limits.
-    Raises ValueError with a descriptive message on failure.
-    """
+def _meshgrid_ravel(
+    d0: int, d1: int, d2: int
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ravelled index arrays for a d0×d1×d2 grid (uint32, C order)."""
+    a, b, c = np.meshgrid(
+        np.arange(d0), np.arange(d1), np.arange(d2), indexing='ij'
+    )
+    return (a.ravel().astype(np.uint32),
+            b.ravel().astype(np.uint32),
+            c.ravel().astype(np.uint32))
+
+
+def _validate_shapes(
+    x: np.ndarray,
+    w: np.ndarray,
+    b: np.ndarray,
+    max_ic: int,
+    max_oc: int,
+    max_hw: int,
+) -> None:
     if x.ndim != 3:
-        raise ValueError(
-            'x must be 3-D [IC, H, W], got shape {}'.format(x.shape))
+        raise ValueError('x must be 3-D [IC, H, W], got shape {}'.format(x.shape))
     IC, H, W = x.shape
 
     if w.ndim != 4 or w.shape[1] != IC or w.shape[2:] != (3, 3):
@@ -280,109 +286,132 @@ def _validate_shapes(x, w, b, max_ic, max_oc, max_hw):
     OC = w.shape[0]
 
     if b.ndim != 1 or b.shape[0] != OC:
-        raise ValueError(
-            'b must be [{}], got shape {}'.format(OC, b.shape))
+        raise ValueError('b must be [{}], got shape {}'.format(OC, b.shape))
 
     if IC > max_ic:
-        raise ValueError('IC={} exceeds MAX_IC={}'.format(IC, max_ic))
+        raise ValueError('IC={} exceeds hardware limit MAX_IC={}'.format(IC, max_ic))
     if OC > max_oc:
-        raise ValueError('OC={} exceeds MAX_OC={}'.format(OC, max_oc))
+        raise ValueError('OC={} exceeds hardware limit MAX_OC={}'.format(OC, max_oc))
     if H > max_hw or W > max_hw:
         raise ValueError(
-            'H={} or W={} exceeds MAX_HW={}'.format(H, W, max_hw))
-    if H < 1 or W < 1 or IC < 1 or OC < 1:
+            'Spatial size {}x{} exceeds hardware limit MAX_HW={}'.format(
+                H, W, max_hw))
+    if min(IC, OC, H, W) < 1:
         raise ValueError(
-            'All dimensions must be ≥ 1: IC={} OC={} H={} W={}'.format(
+            'All dimensions must be >= 1, got IC={} OC={} H={} W={}'.format(
                 IC, OC, H, W))
 
 
-def _quantize(arr, bits=8):
+def _quantize(arr: np.ndarray, bits: int = 8) -> Tuple[np.ndarray, float]:
     """
     Symmetric per-tensor INT8 quantisation.
 
-    Maps arr into [-127, +127] (NOT [-128, +127]).
-    The symmetric range avoids the -128 corner case where
-    INT8 negation overflows in the DPP sign normalisation.
+    Maps arr into [-127, +127] (not [-128, +127]).
+    The symmetric range avoids the -128 corner case where INT8
+    negation overflows in the DPP sign normalisation step.
 
-    Returns (quantised_int8, scale) where scale = max|arr|/127.
+    Returns (quantised_int8, scale) where scale = max|arr| / 127.
     """
     max_val = float(np.max(np.abs(arr)))
     if max_val == 0.0:
         return np.zeros_like(arr, dtype=np.int8), 1.0
 
-    upper = 2 ** (bits - 1) - 1               # 127
+    upper = (1 << (bits - 1)) - 1     # 127 for INT8
     scale = max_val / upper
     q = np.clip(np.round(arr / scale), -upper, upper)
     return q.astype(np.int8), scale
 
 
-def _compute_shift(x_int, w_int, b_int):
+def _compute_shift(
+    x_int: np.ndarray,
+    w_int: np.ndarray,
+    b_int: np.ndarray,
+) -> int:
     """
-    Data-driven adaptive right-shift calibration.
+    Data-driven right-shift calibration.
 
-    Computes the exact INT32 accumulator range by performing the
-    convolution in integer arithmetic (im2col + matmul), then
-    selects the minimum shift that maps the result into [-127, +127].
-
-    This replaces the old worst-case formula
-        shift = ceil(log2(127 × 127 × IC × 9))
-    which wasted 3–5 bits of output precision on typical data.
+    Runs the full INT32 convolution in software to find the exact
+    accumulator range, then chooses the minimum shift that maps the
+    result into [-127, +127].  One bit is traded off to allow <1%
+    saturation in exchange for reduced truncation error.
     """
     IC, H, W = x_int.shape
-    OC       = w_int.shape[0]
+    OC = w_int.shape[0]
 
-    # im2col in INT32  (exact — no floating-point rounding)
-    xp = np.pad(x_int.astype(np.int32),
-                ((0, 0), (1, 1), (1, 1)), mode='constant')
-    patches = np.stack([
-        xp[:, i:i+H, j:j+W] for i in range(3) for j in range(3)
-    ], axis=-1)                                # [IC, H, W, 9]
-    p_flat = patches.transpose(1, 2, 0, 3).reshape(H * W, IC * 9)
-    w_flat = w_int.astype(np.int32).reshape(OC, IC * 9)
-    y_int32 = p_flat.dot(w_flat.T)             # [H*W, OC]
-    y_int32 = y_int32.reshape(H, W, OC).transpose(2, 0, 1)
-    y_int32 += b_int[:, None, None].astype(np.int32)
+    xp = np.pad(x_int.astype(np.int32), ((0, 0), (1, 1), (1, 1)), mode='constant')
+    patches = np.stack(
+        [xp[:, i:i+H, j:j+W] for i in range(3) for j in range(3)],
+        axis=-1,
+    )                                              # [IC, H, W, 9]
+    p_flat  = patches.transpose(1, 2, 0, 3).reshape(H * W, IC * 9)
+    w_flat  = w_int.astype(np.int32).reshape(OC, IC * 9)
+    y_int32 = p_flat.dot(w_flat.T).reshape(H, W, OC).transpose(2, 0, 1)
+    y_int32 += b_int[:, None, None]
 
     max_acc = int(np.max(np.abs(y_int32)))
-
     if max_acc <= 127:
         return 0
 
-    shift = max(0, int(np.ceil(np.log2(max_acc / 127.0))) - 1)
+    import math
+    shift = max(0, math.ceil(math.log2(max_acc / 127.0)) - 1)
     return min(shift, 63)
 
 
-def _ref_conv2d(x, w, b):
+def _ref_conv2d(
+    x: np.ndarray,
+    w: np.ndarray,
+    b: np.ndarray,
+) -> np.ndarray:
     """
-    Float32 reference convolution: padding=1, stride=1, kernel=3×3.
-    Vectorised im2col + matmul (no Python loops).
+    Float32 reference convolution: padding=1, stride=1, kernel=3x3.
+    Vectorised im2col + matmul, no Python loops.
 
     x : [IC, H, W]   w : [OC, IC, 3, 3]   b : [OC]
-    → y : [OC, H, W]  float32
+    -> y : [OC, H, W]  float32
     """
     IC, H, W = x.shape
     OC = w.shape[0]
     xp = np.pad(x, ((0, 0), (1, 1), (1, 1)), mode='constant')
-    patches = np.stack([
-        xp[:, i:i+H, j:j+W] for i in range(3) for j in range(3)
-    ], axis=-1)                                  # [IC, H, W, 9]
+    patches = np.stack(
+        [xp[:, i:i+H, j:j+W] for i in range(3) for j in range(3)],
+        axis=-1,
+    )                                              # [IC, H, W, 9]
     p_flat = patches.transpose(1, 2, 0, 3).reshape(H * W, IC * 9)
     w_flat = w.reshape(OC, IC * 9)
-    y = p_flat.dot(w_flat.T)                     # [H*W, OC]
-    y = y.reshape(H, W, OC).transpose(2, 0, 1).astype(np.float32)
+    y = p_flat.dot(w_flat.T).reshape(H, W, OC).transpose(2, 0, 1).astype(np.float32)
     y += b[:, None, None]
     return y
 
 
-def random_inputs(IC=16, OC=256, H=16, W=16):
+def theory_cycles(P: int, OC: int, H: int, W: int, IC: int) -> int:
+    """
+    Theoretical cycle count for one inference pass.
+
+    Per output pixel:
+      S_ADDR  (1)       : BRAM address prime, reset accumulators
+      S_PIPE  (1)       : pipeline warmup
+      S_MAC  (IC*9 - 1) : steady-state accumulate
+      S_DRAIN (1)       : flush pipeline stage 1
+      S_DRAIN2(1)       : flush pipeline stage 2
+      S_WBACK (P)       : serial writeback (bias + shift + clamp)
+    Total per pixel = IC*9 + P + 2
+    """
+    return (OC // P) * H * W * (IC * 9 + P + 2)
+
+
+def random_inputs(
+    IC: int = 16,
+    OC: int = 256,
+    H: int = 16,
+    W: int = 16,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Generate random float32 test inputs (non-deterministic seed).
 
-    Returns
-    -------
-    x : [IC, H, W]     float32  uniform(-1, 1)
-    w : [OC, IC, 3, 3] float32  uniform(-0.5, 0.5)
-    b : [OC]            float32  uniform(-0.1, 0.1)
+    Returns:
+        x : [IC, H, W]       float32  uniform(-1, 1)
+        w : [OC, IC, 3, 3]   float32  uniform(-0.5, 0.5)
+        b : [OC]              float32  uniform(-0.1, 0.1)
     """
     rng = np.random.default_rng()
     x = rng.uniform(-1.0,  1.0,  (IC, H, W)).astype(np.float32)
